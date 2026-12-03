@@ -59,3 +59,128 @@
 请在那段代码的执行逻辑之后，补充调用我们刚刚建好的 Master Service（或触发 Store 的 Action）的代码，以确保应用启动时能够自动发起请求拉取 Master 数据。
 请告诉我需要修改哪个文件，并给出修改后的完整代码片段。
 请帮我完成这最后一步的“链路打通”。
+
+
+结论
+
+能跑，但它用“单例”换掉了“归属正确”。 而且它想换来的那个单例是假的。
+
+它唯一真正有价值的地方，是你上一轮问的全局消费者场景：ErrorHandler、beforeSend、网络错误抓不到 injector 时，用 route data 反查 service，这恰好比按堆栈猜 URL 更准。所以我的建议是：别把它当 provider 的替代，把它当 provider 的补充。
+
+它换来的“单例”是个伪收益
+
+方案的隐含前提是“provider 会导致多个 service 实例，所以不单例”。但这里有两个不同的单例：
+
+Angular service 实例的个数
+Datadog logger 实例的个数
+
+你真正在乎的是后者，而它由 createLogger 的 Map 缓存保证，出发点是“同一个名字只创建一次”，跟 Angular 的 provider 作用域毫无关系。
+
+反而前者的“多实例”是完全无害的：DatadogLoggerService 本身是没有状态的薄包装，它所有的 info/error 都是把调用转交给那个被缓存的 logger。多 new 一个空壳对象不花任何代价，而 service 单例换不到 logger 单例 —— 就算 service 单例了，createLogger 该调用几次还是调用几次。
+
+所以这个方案的收益 ≈ 0。
+
+它真正丢掉的：归属的定义变了
+
+这是核心区别，一句话：
+
+provider：service 由“这段代码属于哪个 remote”决定。
+route data：service 由“用户此刻停在哪个页面”决定。
+
+你要的是前者。“哪个 remote 出的日志”是代码属性，不是位置属性。用位置去推断来源，只在两者恰好重合时才成立，而它们经常不重合：
+
+ts
+复制代码
+收起
+// remote-a 的某个 root-provided 服务（比如全局埋点、WebSocket 客户端）
+@Injectable({ providedIn: 'root' })
+export class TelemetryService {
+  constructor(private log: LoggerDatadogService) {}
+
+  connect() {
+    this.socket.onerror = () => {
+      // 用户这时可能已经跳到 remote-b 的页面了
+      this.log.error('socket error');   // route data 方案 → service: mfe-remote-b ❌
+    };
+  }
+}
+复制
+
+三个高频误判场景：
+
+场景	provider 方案	route data 方案
+await / setTimeout 回来时用户已切路由	✅ 正确	❌ 算到新 remote
+导航过程中（guard / resolver 抛错，新路由尚未激活）	✅ 正确	❌ 算到上一个 remote
+remote 卸载后残留的监听器（window 事件、worker）	✅ 正确	❌ 算到当前页面
+
+第一种尤其普遍 —— 表单提交失败、接口超时、上传进度回调，这些异步回调的宿主全是 remote-a，但用户早走了。用 route data，你在 Datadog 里看到的是一张“用户当下的页面吃掉了所有迟到的错误”的图，数据的可用性直接崩掉。
+
+实现层面的坑（即使你接受上面那点）
+paramsInheritanceStrategy 的默认值是 'emptyOnly'。 如果 remote 的路由有子路由，在子路由的 ActivatedRoute.snapshot.data 里可能读不到父路由的 logConfig。要么全局配 withRouterConfig({ paramsInheritanceStrategy: 'always' })，要么手动从 routerState.root 一路 firstChild 下钻收集。这个坑很隐蔽：表现为“进了某个二级页面，service 突然变回 mfe-shell”。
+resolveConfig() 不能在构造函数里调。 构造时机早于路由激活，拿到的 routerState 是空的 → 回落到 mfe-shell，而且是静默的。必须每次调用时现取。
+data 没有 DI 的类型校验。 data: { logConfig: {...} } 里拼错一个 service 或少了 version，编译期不报错，运行时静默降级到 shell。用 InjectionToken 时，缺 provider 是一次响亮的 NullInjectorError。在线上日志场景，“静默错标”比“启动报错”危险得多。
+data 可以被 resolver 覆盖成 Observable，snapshot 读到的是过期值。虽然没人会这么干，但类型上不设防。
+测试成本上升。 token 方案单测直接 providers: [{provide: X, useValue: mock}]；route data 方案要 mock 整个 routerState 树，或者改用 RouterTestingHarness 跑真实导航。
+每写一条日志就遍历一次路由树，在 debug 级别的批量日志里能测出开销。要缓存，但一缓存又把“跟随当前路由”变成了“首次调用时的路由”，回到第 2 条。
+什么时候它真的更好
+
+只在一个地方更好：拿不到 injector 的全局消费者。
+
+这正是你前两轮问的问题：
+
+ts
+复制代码
+收起
+// 全局 ErrorHandler —— 从根注入器拿不到 remote 的 token
+@Injectable({ providedIn: 'root' })
+export class MfeErrorHandler implements ErrorHandler {
+  constructor(private router: Router, private log: LoggerDatadogService) {}
+
+  handleError(error: unknown) {
+    const cfg = readLogConfigFromRouter(this.router);   // ← route data 在这里是对的
+    this.log.error(cfg?.service ?? 'mfe-shell', 'angular error', { error: serialize(error) });
+  }
+}
+复制
+
+ErrorHandler、beforeSend 里的未捕获异常、网络错误转发，这几条路径天生没有上下文注入器。对它们，route data 是比“从堆栈里 includes 一个 CDN 路径”更干净的归属手段。上一轮我给 beforeSend 写的堆栈匹配，本质就是在缺这个信息时打的补丁 —— route data 直接把这个信息供给出来了。
+
+推荐做法：两者并用，同一份配置对象
+
+不重复定义，只是喂给两个消费者：
+
+ts
+复制代码
+收起
+// remote-a/src/app/logging.config.ts —— 唯一事实来源
+export const REMOTE_A_LOG = {
+  service: 'mfe-remote-a',
+  version: __MFE_VERSION__,
+  sampleRate: 100,
+} satisfies RemoteLogConfig;
+复制
+ts
+复制代码
+收起
+// remote-a/src/app/remote-a.routes.ts
+export const REMOTE_A_ROUTES: Routes = [{
+  path: '',
+  data: { logConfig: REMOTE_A_LOG },                  // ← 给 ErrorHandler / beforeSend 反查
+  providers: [provideRemoteLogging(REMOTE_A_LOG)],    // ← 给业务代码注入，归属精确
+  children: [ /* ... */ ],
+}];
+复制
+
+对应地，LoggerDatadogService 的设计变成：
+
+业务代码路径：注入拿到 service，service 由 provider 固定，永不出错
+全局消费者路径：router 反查 route data，允许有猜测成分，但至少不靠字符串匹配 URL
+最后兜底：mfe-shell
+一句话决策
+
+如果那位 AI 的方案是“用它替代 provider” → 不建议，归属会从“代码来源”退化成“用户位置”，异步错误的 service 会系统性错标。
+
+如果是“用它给拿不到 injector 的全局钩子提供归属信息” → 很好，比堆栈匹配更准，值得加。
+
+方案本身不新（Angular 里 data 配面包屑、页面标题就是这个路子），但把它当 DI 的替代品去省一次 providers 声明，省下的是两行代码，付出的是数据正确性。
+
