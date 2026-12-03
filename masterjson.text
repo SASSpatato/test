@@ -184,3 +184,92 @@ export const REMOTE_A_ROUTES: Routes = [{
 
 方案本身不新（Angular 里 data 配面包屑、页面标题就是这个路子），但把它当 DI 的替代品去省一次 providers 声明，省下的是两行代码，付出的是数据正确性。
 
+
+
+
+有没有什么更好的实现方式，让每个remote有自己的service name，同时forwardErrorsToLogs: true 也能识别不同的service
+
+Claude-Opus-5.5
+引用
+复制
+结论先说
+可以做到，代码也不算多。真正卡住你的地方在于归属如何判定，SDK 本身并没有把这条路堵死：forwardErrorsToLogs 捕获的是 window.onerror / unhandledrejection / console.error 这类全局事件，这些事件没有“我来自哪个 remote”的信息。SDK 只能把它们交给主 logger，因此这些事件的 service 一律是 init 里那个值。
+
+所以思路是：init 只做一次，始终保持 forwardErrorsToLogs: true，在 beforeSend 里按“这条错误属于谁的代码”重写 service。beforeSend 是唯一能看到所有日志（包括转发出来的错误）并改写它们的地方。
+
+推荐方案：单 init + beforeSend 归属
+1. 建立 remote 与服务名的映射表
+归属判定用到两个证据源，第一个精准、第二个兜底：
+
+ts
+复制代码
+收起
+// host/src/datadog/remote-registry.ts
+export interface RemoteDef {
+  service: string;
+  assets: string[];   // 该 remote 的资源 URL 前缀（remoteEntry / publicPath / CDN 路径）
+  routes: string[];   // 路由前缀，兜底用
+}
+
+export const MAIN_SERVICE = 'mfe-shell';
+
+export const REMOTES: RemoteDef[] = [
+  { service: 'mfe-remote-a', assets: ['https://cdn.example.com/remote-a/'], routes: ['/a'] },
+  { service: 'mfe-remote-b', assets: ['https://cdn.example.com/remote-b/'], routes: ['/b'] },
+];
+
+export function serviceFromStack(stack: string): string | null {
+  if (!stack) return null;
+  for (const r of REMOTES) {
+    if (r.assets.some((a) => stack.includes(a))) return r.service;
+  }
+  return null;
+}
+
+export function serviceFromUrl(path: string): string {
+  for (const r of REMOTES) {
+    if (r.routes.some((p) => path.startsWith(p))) return r.service;
+  }
+  return MAIN_SERVICE;
+}
+复制
+2. init 里挂钩子
+ts
+复制代码
+收起
+datadogLogs.init({
+  clientToken: cfg.clientToken,
+  site: cfg.site,
+  service: MAIN_SERVICE,
+  env: cfg.env,
+  version: cfg.version,
+  forwardErrorsToLogs: true,
+
+  beforeSend: (event: any) => {
+    // createLogger 已经明确指定过 service 的日志，别动
+    if (event.service && event.service !== MAIN_SERVICE) return true;
+
+    const stack: string = event.error?.stack ?? event.stack ?? '';
+    event.service =
+      serviceFromStack(stack) ??            // ① 精确：堆栈里有 remote-a 的 chunk URL
+      serviceFromUrl(location.pathname);    // ② 兜底：当前路由属于哪个 remote
+    return true;
+  },
+});
+复制
+3. 主动日志仍然走 createLogger
+beforeSend 只负责“猜”，主动埋点不需要猜，继续用 per-logger 的 service 更准、也省得依赖路径规则：
+
+ts
+复制代码
+收起
+const logger = datadogLogs.createLogger('mfe-remote-a', { service: 'mfe-remote-a' });
+logger.info('checkout clicked', { orderId: 42 });
+
+
+这个方案能成立的前提
+每个 remote 的资源 URL 必须可区分。 堆栈里出现的是 chunk 的完整 URL，所以只要你的 MF 配置里各个 remote 来自不同 origin 或不同路径（https://cdn/remote-a/... vs https://cdn/remote-b/...），用 includes 就能匹配；压缩后的代码堆栈也带完整 URL，不影响。
+
+如果所有 remote 都从同一个路径发（比如都挂在 /static/js/ 下、文件名只有 hash 差异），那就把 webpack 的 output.publicPath 按 remote 区分开；这是 MF 部署时本来就该做的事，顺带解决了归属问题。
+
+
